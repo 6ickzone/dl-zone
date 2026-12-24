@@ -1233,6 +1233,25 @@ async function resolveInstagram(cleanUrl: string): Promise<ResolvedMedia> {
   };
 }
 
+/**
+ * Snapsave sometimes returns its own render.php wrapper instead of the direct
+ * CDN file. The wrapper token carries the real video URL; use that so the
+ * download proxy never hits an HTML page.
+ */
+function unwrapFacebookMediaUrl(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    if (!/(^|\.)snapsave\.app$/i.test(parsed.hostname)) return raw;
+    const token = parsed.searchParams.get('token');
+    const payloadPart = token?.split('.')[1];
+    if (!payloadPart) return raw;
+    const payload = JSON.parse(Buffer.from(payloadPart, 'base64url').toString('utf8'));
+    return typeof payload?.video_url === 'string' ? payload.video_url : raw;
+  } catch {
+    return raw;
+  }
+}
+
 async function resolveFacebook(cleanUrl: string): Promise<ResolvedMedia> {
   let mediaList: any[] = [];
   let description = '';
@@ -1276,6 +1295,19 @@ async function resolveFacebook(cleanUrl: string): Promise<ResolvedMedia> {
     }
   }
 
+  // Unwrap wrapper URLs, remove duplicates, and drop files that fail a real
+  // source check so every listed option can be downloaded.
+  const seenMediaUrls = new Set<string>();
+  const candidates: any[] = [];
+  for (const media of mediaList) {
+    const url = isPublicUrlOrNull(unwrapFacebookMediaUrl(String(media?.url || '')));
+    if (!url || seenMediaUrls.has(url)) continue;
+    seenMediaUrls.add(url);
+    candidates.push({ ...media, url });
+  }
+  const checks = await Promise.all(candidates.map((media) => preflightMedia(media.url)));
+  mediaList = candidates.filter((_, index) => checks[index].ok);
+
   if (mediaList.length === 0) {
     throw new Error('Video Facebook tidak dapat diambil. Pastikan video publik, bukan dari grup privat, dan tautannya masih aktif.');
   }
@@ -1318,6 +1350,36 @@ async function resolveFacebook(cleanUrl: string): Promise<ResolvedMedia> {
   };
 }
 
+function pinterestOriginalUrl(rawUrl: string): string | null {
+  const normalized = isPublicUrlOrNull(rawUrl);
+  if (!normalized) return null;
+  try {
+    const url = new URL(normalized);
+    if (!/(^|\.)pinimg\.com$/i.test(url.hostname)) return normalized;
+    url.pathname = url.pathname.replace(/^\/(?:\d+x|originals)\//, '/originals/');
+    return url.toString();
+  } catch {
+    return normalized;
+  }
+}
+
+async function verifiedImageUrl(rawUrl: string | null): Promise<string | null> {
+  const url = isPublicUrlOrNull(rawUrl || '');
+  if (!url) return null;
+  try {
+    const res = await fetchWithTimeout(
+      url,
+      { headers: mediaFetchHeaders(url, { Range: 'bytes=0-1', Accept: 'image/avif,image/webp,image/*,*/*;q=0.8' }) },
+      8000
+    );
+    const type = (res.headers.get('content-type') || '').toLowerCase();
+    await res.body?.cancel().catch(() => undefined);
+    return res.ok && type.startsWith('image/') ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 async function resolvePinterest(cleanUrl: string): Promise<ResolvedMedia> {
   let finalUrl = cleanUrl;
   if (/pin\.it/i.test(cleanUrl)) {
@@ -1333,34 +1395,76 @@ async function resolvePinterest(cleanUrl: string): Promise<ResolvedMedia> {
   const pinId = finalUrl.match(/pin\/(\d+)/)?.[1] || cleanUrl.match(/pin\/(\d+)/)?.[1] || '';
   if (!pinId) throw new Error('Tautan Pinterest tidak mengandung ID pin yang valid.');
 
-  const pidget = await fetchWithTimeout(
-    `https://widgets.pinterest.com/v3/pidgets/pins/info/?pin_ids=${pinId}`,
-    { headers: { 'User-Agent': BROWSER_USER_AGENT } },
-    12000
-  );
-  if (!pidget.ok) throw new Error(`Pinterest menolak permintaan (HTTP ${pidget.status}).`);
+  // The widget endpoint covers most pins but returns an empty list for some
+  // live pins, so the pin page itself is used as a fallback.
+  let info: any = null;
+  try {
+    const pidget = await fetchWithTimeout(
+      `https://widgets.pinterest.com/v3/pidgets/pins/info/?pin_ids=${pinId}`,
+      { headers: { 'User-Agent': BROWSER_USER_AGENT } },
+      12000
+    );
+    if (pidget.ok) {
+      const payload: any = await pidget.json();
+      const entry = Array.isArray(payload?.data) ? payload.data[0] : payload?.data?.[pinId] || payload?.data;
+      if (entry && typeof entry === 'object') info = entry;
+    }
+  } catch (err) {
+    console.warn('Pinterest widget warning:', (err as Error).message);
+  }
 
-  const payload: any = await pidget.json();
-  const info = Array.isArray(payload?.data) ? payload.data[0] : payload?.data?.[pinId] || payload?.data;
-  if (!info) throw new Error('Pin Pinterest tidak ditemukan atau sudah dihapus.');
-
-  const storyPages = info.story_pin_data?.pages;
+  const storyPages = info?.story_pin_data?.pages;
   const storyImage = storyPages?.[0]?.blocks?.[0]?.image?.images?.originals?.url || storyPages?.[0]?.image?.images?.originals?.url;
-  const rawImage =
-    storyImage ||
-    info.images?.orig?.url ||
-    info.images?.['564x']?.url ||
-    info.images?.['236x']?.url ||
-    info.image;
-  const imageUrl = isPublicUrlOrNull(rawImage);
-  if (!imageUrl) throw new Error('Pinterest tidak mengembalikan URL gambar asli untuk pin ini.');
+  const rawCandidates: string[] = [
+    storyImage,
+    info?.images?.orig?.url,
+    info?.images?.['1200x']?.url,
+    info?.images?.['736x']?.url,
+    info?.images?.['564x']?.url,
+    info?.images?.['236x']?.url,
+    info?.image,
+  ].filter((value): value is string => typeof value === 'string' && value.length > 0);
 
-  const rawTitle = (info.description || info.board?.name || '').toString().trim();
-  const title = (rawTitle || 'Foto Pinterest').slice(0, 120);
-  const rawAuthor = (info.pinner?.username || info.pinner?.full_name || info.native_creator?.full_name || '')
+  let imageUrl: string | null = null;
+  for (const candidate of rawCandidates) {
+    imageUrl = await verifiedImageUrl(pinterestOriginalUrl(candidate));
+    if (imageUrl) break;
+  }
+
+  let meta: ReturnType<typeof extractMetaTags> | null = null;
+  try {
+    const page = await fetchWithTimeout(
+      `https://www.pinterest.com/pin/${pinId}/`,
+      { headers: { 'User-Agent': BROWSER_USER_AGENT, 'Accept-Language': 'en-US,en;q=0.9' }, redirect: 'follow' },
+      12000
+    );
+    if (page.ok) {
+      meta = extractMetaTags(await page.text());
+      if (!imageUrl && meta.image) {
+        imageUrl = (await verifiedImageUrl(pinterestOriginalUrl(meta.image))) || (await verifiedImageUrl(meta.image));
+      }
+    }
+  } catch (err) {
+    console.warn('Pinterest page warning:', (err as Error).message);
+  }
+
+  if (!imageUrl) {
+    for (const candidate of rawCandidates) {
+      imageUrl = await verifiedImageUrl(candidate);
+      if (imageUrl) break;
+    }
+  }
+  if (!imageUrl) throw new Error('Pin Pinterest tidak ditemukan atau gambarnya tidak dapat diakses.');
+
+  const rawTitle = (info?.description || info?.rich_metadata?.title || meta?.title || info?.board?.name || '')
     .toString()
     .trim();
-  const author = rawAuthor ? (rawAuthor.startsWith('@') ? rawAuthor : `@${rawAuthor}`) : 'Pinterest';
+  const title = (decodeHtmlEntities(rawTitle) || 'Foto Pinterest').slice(0, 120);
+  const rawAuthor = (info?.pinner?.username || info?.pinner?.full_name || info?.native_creator?.full_name || '')
+    .toString()
+    .trim();
+  const cleanAuthor = decodeHtmlEntities(rawAuthor);
+  const author = cleanAuthor ? (cleanAuthor.startsWith('@') ? cleanAuthor : `@${cleanAuthor}`) : 'Pinterest';
   const base = safeBaseName(`DownloaderZone_Pinterest_${pinId}`, 'pinterest');
 
   return {
