@@ -303,6 +303,9 @@ function extractYouTubeId(raw: string): string | null {
 function youTubeErrorMessage(error: any): string {
   const raw = String(error?.message || error || '').toLowerCase();
   if (raw.includes('private')) return 'Video YouTube ini privat dan tidak bisa diakses tanpa izin pemiliknya.';
+  if (raw.includes('not a bot') || raw.includes('confirm you')) {
+    return 'YouTube memblokir akses dari server ini (verifikasi bot). Coba lagi beberapa saat atau gunakan tautan lain.';
+  }
   if (raw.includes('age') || raw.includes('sign in') || raw.includes('login')) {
     return 'Video YouTube ini dibatasi usia atau memerlukan login, sehingga tidak bisa diunduh.';
   }
@@ -1664,7 +1667,109 @@ async function resolveTwitch(cleanUrl: string): Promise<ResolvedMedia> {
   };
 }
 
+/**
+ * YouTube resolver backed by gendownload.com, which fetches video metadata and
+ * stream URLs from a residential IP. This avoids YouTube's "Sign in to confirm
+ * you're not a bot" block that hits datacenter IPs (Vercel) when using ytdl.
+ */
+async function resolveYouTubeViaFreeTheVideo(cleanUrl: string): Promise<ResolvedMedia> {
+  const videoId = extractYouTubeId(cleanUrl);
+  let response = await fetchWithTimeout(
+    'https://freethevideo.com/api/v1/downloads',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: cleanUrl }),
+    },
+    60000
+  );
+  if (!response.ok) {
+    throw new Error(`YouTube resolver (FreeTheVideo) menolak permintaan (HTTP ${response.status}).`);
+  }
+  let data: any = await response.json();
+
+  // FreeTheVideo sometimes processes asynchronously; poll until ready.
+  const deadline = Date.now() + 90000;
+  while (data?.status && data.status !== 'ready' && data.status !== 'failed' && Date.now() < deadline) {
+    const waitMs = Math.max(2000, Number(data?.poll_after_seconds || 5) * 1000);
+    await new Promise((resolve) => setTimeout(resolve, Math.min(waitMs, 10000)));
+    const statusUrl = data?.status_url;
+    if (!statusUrl || !isPublicHttpUrl(String(statusUrl))) break;
+    const pollRes = await fetchWithTimeout(String(statusUrl), { headers: { 'Accept': 'application/json' } }, 30000);
+    if (!pollRes.ok) break;
+    data = await pollRes.json();
+  }
+
+  if (data?.status === 'failed') {
+    throw new Error(data?.error?.message || 'YouTube tidak dapat diproses oleh FreeTheVideo.');
+  }
+
+  const downloadUrlRemote = isPublicUrlOrNull(data?.download_url);
+  if (!downloadUrlRemote) {
+    throw new Error(data?.error?.message || 'YouTube tidak mengembalikan tautan unduhan yang valid.');
+  }
+
+  const base = safeBaseName(`DownloaderZone_YouTube_${data?.title || videoId || 'video'}`, 'youtube');
+  const sizeMb = Number(data?.size_mb);
+  const fileSize = Number.isFinite(sizeMb) && sizeMb > 0 ? formatBytes(sizeMb * 1024 * 1024) : undefined;
+
+  const qualities: Quality[] = [
+    {
+      id: 'youtube-ftv',
+      label: 'Video MP4 (kualitas asli)',
+      format: 'mp4',
+      fileSize,
+      downloadUrl: downloadUrl(downloadUrlRemote, `${base}.mp4`),
+      isPopular: true,
+      badge: 'MP4',
+    },
+  ];
+
+  const audioQualities: Quality[] = [convertedMp3(downloadUrlRemote, base)];
+
+  const thumbRemote = videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : null;
+  const thumbnail = isPublicUrlOrNull(thumbRemote) ? thumbUrl(thumbRemote!) : undefined;
+
+  return {
+    platform: 'youtube',
+    platformName: 'YouTube',
+    title: data?.title || 'Video YouTube',
+    author: 'YouTube',
+    thumbnail,
+    date: 'YouTube',
+    mediaType: 'video',
+    directVideoUrl: streamUrl(downloadUrlRemote),
+    embedUrl: videoId ? `https://www.youtube.com/watch?v=${videoId}` : undefined,
+    qualities,
+    audioQualities,
+  };
+}
+
 async function resolveYouTube(cleanUrl: string): Promise<ResolvedMedia> {
+  // Prefer the residential-IP resolver; fall back to direct ytdl-core (works for
+  // some videos / local runs) when it is unavailable.
+  // Prefer direct ytdl-core when it works (richer quality options, local-friendly).
+  try {
+    return await resolveYouTubeViaYtdl(cleanUrl);
+  } catch (error) {
+    console.warn('YouTube ytdl fallback:', (error as Error)?.message);
+  }
+  // Fall back to FreeTheVideo (residential IP) for datacenter-blocked videos.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await resolveYouTubeViaFreeTheVideo(cleanUrl);
+    } catch (error) {
+      const msg = (error as Error)?.message || '';
+      console.warn('YouTube FreeTheVideo attempt failed:', msg);
+      if (msg.includes('429') && attempt < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 4000 * (attempt + 1)));
+      }
+    }
+  }
+  throw new Error('YouTube tidak dapat membaca video ini. Pastikan video publik dan tautannya masih aktif.');
+}
+
+async function resolveYouTubeViaYtdl(cleanUrl: string): Promise<ResolvedMedia> {
   const videoId = extractYouTubeId(cleanUrl);
   if (!videoId) {
     if (/\/playlist|list=/i.test(cleanUrl)) {
