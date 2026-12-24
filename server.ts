@@ -1,5 +1,4 @@
 import express, { Request, Response as ExpressResponse } from 'express';
-import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { Readable } from 'stream';
@@ -18,10 +17,33 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+const IS_VERCEL = Boolean(process.env.VERCEL);
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
-const FFMPEG_PATH = ffmpegStatic || 'ffmpeg';
 
-app.use(express.json());
+function resolveFfmpegPath(): string {
+  const binaryName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  const candidates = [
+    ffmpegStatic,
+    path.join(process.cwd(), 'node_modules', 'ffmpeg-static', binaryName),
+  ].filter((candidate): candidate is string => typeof candidate === 'string' && candidate.length > 0);
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return ffmpegStatic || 'ffmpeg';
+}
+
+const FFMPEG_PATH = resolveFfmpegPath();
+
+const jsonBodyParser = express.json();
+app.use((req, res, next) => {
+  // Vercel's Node runtime can pre-parse the JSON body into req.body.
+  // Skip the stream parser in that case so the parsed body is kept.
+  const existingBody = (req as any).body;
+  if (existingBody && typeof existingBody === 'object' && Object.keys(existingBody).length > 0) {
+    return next();
+  }
+  return jsonBodyParser(req, res, next);
+});
 
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
@@ -1975,11 +1997,17 @@ app.post('/api/parse', async (req: Request, res: ExpressResponse) => {
 
 async function startServer() {
   if (process.env.NODE_ENV === 'production') {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (_req: Request, res: ExpressResponse) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
-    });
+    if (!IS_VERCEL) {
+      app.use(express.static(path.resolve(__dirname, 'dist')));
+      app.get('*', (_req: Request, res: ExpressResponse) => {
+        res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+      });
+    }
   } else {
+    // Load Vite only in development. The dynamic specifier keeps the Vite
+    // bundle out of the serverless function on Vercel.
+    const viteModuleName = 'vite';
+    const { createServer: createViteServer } = await import(viteModuleName);
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1996,7 +2024,12 @@ process.on('unhandledRejection', (reason) => {
   console.error('Unhandled rejection:', reason);
 });
 
-startServer().catch((error) => {
-  console.error('Failed to start server:', error);
-  process.exit(1);
-});
+export { app };
+export default app;
+
+if (!IS_VERCEL) {
+  startServer().catch((error) => {
+    console.error('Failed to start server:', error);
+    process.exit(1);
+  });
+}
