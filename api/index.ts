@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import app from '../server';
+import app from '../server.js';
 
 /**
  * Vercel serverless entry point. Every /api/* request is rewritten here and
